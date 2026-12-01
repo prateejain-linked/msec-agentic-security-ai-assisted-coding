@@ -1,3 +1,4 @@
+using System.Text.Json;
 using CatalogService.Models;
 using CatalogService.Simulated;
 
@@ -6,10 +7,6 @@ namespace CatalogService.Services;
 /// <summary>
 /// Business logic for the product catalog. Talks to the simulated Cosmos
 /// container (products), Blob container (images) and Queue (events).
-///
-/// NOTE FOR CANDIDATE: several behaviours in this class are incorrect. The test
-/// suite documents the expected behaviour. Use your AI agent to locate and fix
-/// the defects, then implement the bonus image-upload flow.
 /// </summary>
 public class ProductService
 {
@@ -47,14 +44,21 @@ public class ProductService
 
     public async Task<ServiceResult<IReadOnlyList<Product>>> ListAsync(string? category, int page, int pageSize)
     {
+        if (page < 1 || pageSize < 1)
+        {
+            return ServiceResult<IReadOnlyList<Product>>.BadRequest("page and pageSize must be at least 1.");
+        }
+
         var all = await _products.QueryAsync(p =>
             category is null || p.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
 
-        var ordered = all.OrderBy(p => p.Id, StringComparer.Ordinal).ToList();
-
-        // BUG #1: pagination parameters are ignored — every matching item is
-        // returned regardless of page / pageSize.
-        IReadOnlyList<Product> items = ordered;
+        // long arithmetic avoids int overflow for very large page numbers.
+        var skip = (int)Math.Min((long)(page - 1) * pageSize, int.MaxValue);
+        IReadOnlyList<Product> items = all
+            .OrderBy(p => p.Id, StringComparer.Ordinal)
+            .Skip(skip)
+            .Take(pageSize)
+            .ToList();
 
         return ServiceResult<IReadOnlyList<Product>>.Ok(items);
     }
@@ -62,20 +66,22 @@ public class ProductService
     public async Task<ServiceResult<Product>> GetAsync(string id)
     {
         var product = await _products.ReadItemAsync(id);
-
-        // BUG #4: a missing product is returned as a 200 with a null body
-        // instead of a 404.
-        return ServiceResult<Product>.Ok(product!);
+        return product is null
+            ? ServiceResult<Product>.NotFound($"Product '{id}' not found")
+            : ServiceResult<Product>.Ok(product);
     }
 
     public async Task<ServiceResult<Product>> CreateAsync(CreateProductRequest request)
     {
-        // BUG #3: no validation — a zero/negative price (or empty name) is accepted.
+        var error = Validate(request.Name, request.Category, request.Price, request.Stock);
+        if (error is not null)
+        {
+            return ServiceResult<Product>.BadRequest(error);
+        }
 
         var product = new Product
         {
-            // BUG #2: the id is never generated, so the stored document and the
-            // response come back with an empty id and cannot be fetched later.
+            Id = Guid.NewGuid().ToString(),
             Name = request.Name,
             Category = request.Category,
             Price = request.Price,
@@ -92,6 +98,12 @@ public class ProductService
         if (existing is null)
         {
             return ServiceResult<Product>.NotFound($"Product '{id}' not found");
+        }
+
+        var error = Validate(request.Name, request.Category, request.Price, request.Stock);
+        if (error is not null)
+        {
+            return ServiceResult<Product>.BadRequest(error);
         }
 
         existing.Name = request.Name;
@@ -112,15 +124,43 @@ public class ProductService
     }
 
     /// <summary>
-    /// BONUS: attach an image to a product. The expected end-to-end behaviour is:
-    ///   1. validate the product exists (404 otherwise),
-    ///   2. upload the bytes to the simulated Blob container,
-    ///   3. persist the resulting blob URL on the product (ImageUrl),
-    ///   4. publish an "ImageAdded" event onto the simulated Queue.
-    /// This is intentionally NOT implemented — design and build it.
+    /// Attaches an image to a product: uploads the bytes to Blob storage, persists
+    /// the blob URL on the product, and publishes an "ImageAdded" event.
     /// </summary>
-    public Task<ServiceResult<Product>> AttachImageAsync(string id, byte[] content, string contentType)
+    public async Task<ServiceResult<Product>> AttachImageAsync(string id, byte[] content, string contentType)
     {
-        throw new NotImplementedException("Bonus: implement the image-upload end-to-end flow.");
+        var product = await _products.ReadItemAsync(id);
+        if (product is null)
+        {
+            return ServiceResult<Product>.NotFound($"Product '{id}' not found");
+        }
+
+        if (content.Length == 0)
+        {
+            return ServiceResult<Product>.BadRequest("Image content must not be empty.");
+        }
+
+        var blobName = $"{id}/{Guid.NewGuid():N}";
+        product.ImageUrl = await _images.UploadAsync(blobName, content);
+        var updated = await _products.ReplaceItemAsync(product);
+
+        await _events.SendMessageAsync(JsonSerializer.Serialize(new
+        {
+            type = "ImageAdded",
+            productId = id,
+            imageUrl = product.ImageUrl,
+            contentType
+        }));
+
+        return ServiceResult<Product>.Ok(updated);
+    }
+
+    private static string? Validate(string? name, string? category, decimal price, int stock)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "Name is required.";
+        if (string.IsNullOrWhiteSpace(category)) return "Category is required.";
+        if (price <= 0) return "Price must be greater than zero.";
+        if (stock < 0) return "Stock cannot be negative.";
+        return null;
     }
 }
