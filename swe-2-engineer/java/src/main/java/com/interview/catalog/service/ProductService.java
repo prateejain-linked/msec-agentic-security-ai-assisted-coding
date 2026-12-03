@@ -10,14 +10,11 @@ import org.springframework.stereotype.Service;
 
 import java.util.Comparator;
 import java.util.List;
+import java.util.UUID;
 
 /**
  * Business logic for the product catalog. Talks to the simulated Cosmos container
  * (products), Blob container (images) and Queue (events).
- *
- * NOTE FOR CANDIDATE: several behaviours in this class are incorrect. The test
- * suite documents the expected behaviour. Use your AI agent to locate and fix
- * the defects, then implement the bonus image-upload flow.
  */
 @Service
 public class ProductService {
@@ -50,16 +47,18 @@ public class ProductService {
     }
 
     public ServiceResult<List<Product>> list(String category, int page, int pageSize) {
+        if (page < 1 || pageSize < 1) {
+            return ServiceResult.badRequest("Page and page size must be positive");
+        }
+
         List<Product> all = products.query(p ->
                 category == null || p.getCategory().equalsIgnoreCase(category));
 
-        List<Product> ordered = all.stream()
+        List<Product> items = all.stream()
                 .sorted(Comparator.comparing(Product::getId))
+                .skip(((long) page - 1) * pageSize)
+                .limit(pageSize)
                 .toList();
-
-        // BUG #1: pagination parameters are ignored — every matching item is
-        // returned regardless of page / pageSize.
-        List<Product> items = ordered;
 
         return ServiceResult.ok(items);
     }
@@ -67,17 +66,19 @@ public class ProductService {
     public ServiceResult<Product> get(String id) {
         Product product = products.readItem(id);
 
-        // BUG #4: a missing product is returned as a 200 with a null body
-        // instead of a 404.
+        if (product == null) {
+            return ServiceResult.notFound("Product '" + id + "' not found");
+        }
         return ServiceResult.ok(product);
     }
 
     public ServiceResult<Product> create(CreateProductRequest request) {
-        // BUG #3: no validation — a zero/negative price (or empty name) is accepted.
+        if (request.price() <= 0) {
+            return ServiceResult.badRequest("Price must be positive");
+        }
 
         Product product = new Product();
-        // BUG #2: the id is never generated, so the stored document and the
-        // response come back with an empty id and cannot be fetched later.
+        product.setId(UUID.randomUUID().toString());
         product.setName(request.name());
         product.setCategory(request.category());
         product.setPrice(request.price());
@@ -116,9 +117,17 @@ public class ProductService {
      *   2. upload the bytes to the simulated Blob container,
      *   3. persist the resulting blob URL on the product (imageUrl),
      *   4. publish an "ImageAdded" event onto the simulated Queue.
-     * This is intentionally NOT implemented — design and build it.
      */
     public ServiceResult<Product> attachImage(String id, byte[] content, String contentType) {
-        throw new UnsupportedOperationException("Bonus: implement the image-upload end-to-end flow.");
+        Product product = products.readItem(id);
+        if (product == null) {
+            return ServiceResult.notFound("Product '" + id + "' not found");
+        }
+
+        String imageUrl = images.upload(id + "-" + UUID.randomUUID(), content);
+        product.setImageUrl(imageUrl);
+        Product updated = products.replaceItem(product);
+        events.sendMessage("ImageAdded:" + id);
+        return ServiceResult.ok(updated);
     }
 }
